@@ -100,6 +100,13 @@ another turn. Its invariant is: an assigned open issue should have either a
 live execution path, a durable reason to wait, or a visible terminal/blocking
 disposition.
 
+An `agent_wakeup_requests` row in `deferred_issue_execution` is a waiter owned
+by the issue's active run. It is not a live execution path by itself. If that
+run ends before it promotes an accepted interaction wake, reconciliation must
+replay the saved response and wake context into a replacement run. It marks the
+deferred row `coalesced` only after the replacement run is queued, so a failed
+enqueue does not lose the response.
+
 ## Why DOT-2 looped
 
 DOT-2's runner repeatedly produced a successful result that reported `done`.
