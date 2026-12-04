@@ -991,36 +991,46 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
   }
 
   async function hasActiveExecutionPath(companyId: string, issueId: string, agentId?: string | null) {
-    const [run, deferredWake] = await Promise.all([
+    const activeStatuses = [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES];
+    const [contextRun, lockedRun] = await Promise.all([
       db
         .select({ id: heartbeatRuns.id })
         .from(heartbeatRuns)
         .where(
           and(
             eq(heartbeatRuns.companyId, companyId),
-            inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
-            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+            inArray(heartbeatRuns.status, activeStatuses),
+            or(
+              sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+              sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
+            ),
             agentId ? eq(heartbeatRuns.agentId, agentId) : sql`true`,
           ),
         )
         .limit(1)
         .then((rows) => rows[0] ?? null),
       db
-        .select({ id: agentWakeupRequests.id })
-        .from(agentWakeupRequests)
+        .select({ id: heartbeatRuns.id })
+        .from(issues)
+        .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issues.executionRunId))
         .where(
           and(
-            eq(agentWakeupRequests.companyId, companyId),
-            eq(agentWakeupRequests.status, "deferred_issue_execution"),
-            sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
-            agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,
+            eq(issues.companyId, companyId),
+            eq(issues.id, issueId),
+            eq(heartbeatRuns.companyId, companyId),
+            inArray(heartbeatRuns.status, activeStatuses),
           ),
         )
         .limit(1)
         .then((rows) => rows[0] ?? null),
     ]);
 
-    return Boolean(run || deferredWake);
+    // A deferred wake is only a waiter; the heartbeat run that owns the issue
+    // is what will promote it. Counting a deferred row by itself makes an
+    // orphaned interaction continuation look live forever after that run has
+    // disappeared. The interaction-recovery path below can then replay the
+    // accepted response and coalesce the orphaned row onto the new run.
+    return Boolean(contextRun || lockedRun);
   }
 
   async function hasPendingWakeInteraction(companyId: string, issueId: string) {
@@ -1220,6 +1230,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
   }
 
   async function enqueueStrandedIssueRecovery(input: {
+    companyId: string;
     issueId: string;
     agentId: string;
     reason: "issue_assignment_recovery" | "issue_continuation_needed" | typeof EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON;
@@ -1228,6 +1239,30 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     retryOfRunId?: string | null;
     extraContext?: Record<string, unknown>;
   }) {
+    const interactionId = input.reason === "issue_continuation_needed"
+      && typeof input.extraContext?.interactionId === "string"
+      ? input.extraContext.interactionId
+      : null;
+    const orphanedInteractionWakes = interactionId
+      ? await db
+          .select()
+          .from(agentWakeupRequests)
+          .where(
+            and(
+              eq(agentWakeupRequests.companyId, input.companyId),
+              eq(agentWakeupRequests.agentId, input.agentId),
+              eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`,
+              sql`${agentWakeupRequests.payload} ->> 'interactionId' = ${interactionId}`,
+            ),
+          )
+          .orderBy(asc(agentWakeupRequests.requestedAt))
+      : [];
+    const replayedDeferredWake = orphanedInteractionWakes[0] ?? null;
+    const replayedPayload = parseObject(replayedDeferredWake?.payload);
+    const replayedContext = parseObject(replayedPayload[DEFERRED_WAKE_CONTEXT_KEY]);
+    delete replayedPayload[DEFERRED_WAKE_CONTEXT_KEY];
+
     let predecessorExecutionStage: Record<string, unknown> | null = null;
     if (input.retryOfRunId) {
       const [predecessor] = await db
@@ -1251,6 +1286,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       triggerDetail: "system",
       reason: input.reason,
       payload: withRecoveryContext({
+        ...replayedPayload,
         issueId: input.issueId,
         ...(predecessorExecutionStage
           ? { executionStage: predecessorExecutionStage }
@@ -1261,6 +1297,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       requestedByActorType: "system",
       requestedByActorId: null,
       contextSnapshot: withRecoveryContext({
+        ...replayedContext,
         issueId: input.issueId,
         taskId: input.issueId,
         wakeReason: input.reason,
@@ -1273,6 +1310,29 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         ...(input.extraContext ?? {}),
       }, "normal_model"),
     });
+
+    if (queued && replayedDeferredWake) {
+      const now = new Date();
+      await db
+        .update(agentWakeupRequests)
+        .set({
+          status: "coalesced",
+          runId: queued.id,
+          finishedAt: now,
+          error: null,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            inArray(
+              agentWakeupRequests.id,
+              orphanedInteractionWakes.map((wake) => wake.id),
+            ),
+            eq(agentWakeupRequests.companyId, replayedDeferredWake.companyId),
+            eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          ),
+        );
+    }
 
     if (queued && input.retryOfRunId) {
       return db
@@ -3755,11 +3815,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         continue;
       }
 
-      if (await hasActiveExecutionPath(
-        issue.companyId,
-        issue.id,
-        issue.status === "in_review" ? agentId : null,
-      )) {
+      if (await hasActiveExecutionPath(issue.companyId, issue.id, agentId)) {
         result.skipped += 1;
         continue;
       }
@@ -3995,6 +4051,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
           }
 
           const queued = await enqueueStrandedIssueRecovery({
+            companyId: issue.companyId,
             issueId: issue.id,
             agentId,
             reason: "issue_continuation_needed",
@@ -4138,6 +4195,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         }
 
         const queued = await enqueueStrandedIssueRecovery({
+          companyId: issue.companyId,
           issueId: issue.id,
           agentId: participantAgentId,
           reason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
@@ -4219,6 +4277,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         }
 
         const queued = await enqueueStrandedIssueRecovery({
+          companyId: issue.companyId,
           issueId: issue.id,
           agentId,
           reason: "issue_assignment_recovery",
@@ -4342,6 +4401,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         }
 
         const queued = await enqueueStrandedIssueRecovery({
+          companyId: issue.companyId,
           issueId: issue.id,
           agentId,
           reason: "issue_continuation_needed",
@@ -4471,6 +4531,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       }
 
       const queued = await enqueueStrandedIssueRecovery({
+        companyId: issue.companyId,
         issueId: issue.id,
         agentId,
         reason: "issue_continuation_needed",
