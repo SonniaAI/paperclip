@@ -6847,6 +6847,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const agentId = randomUUID();
     const issueId = randomUUID();
     const interactionId = randomUUID();
+    const deferredWakeId = randomUUID();
+    const ownerRunId = randomUUID();
     const resolvedAt = new Date("2026-03-19T00:05:00.000Z");
     const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
 
@@ -6885,22 +6887,107 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       id: interactionId,
       companyId,
       issueId,
-      kind: "request_confirmation",
+      kind: "request_checkbox_confirmation",
       status: "accepted",
       continuationPolicy: "wake_assignee_on_accept",
       createdByAgentId: agentId,
       resolvedByUserId: "responsible-user",
       resolvedAt,
       updatedAt: resolvedAt,
-      payload: { version: 1, prompt: "Approve the plan?" },
-      result: { outcome: "accepted" },
+      payload: {
+        version: 1,
+        prompt: "Choose an option",
+        options: [{ id: "option-a", label: "Option A" }],
+      },
+      result: { outcome: "accepted", selectedOptionIds: ["option-a"] },
+    });
+
+    await db.insert(agentWakeupRequests).values({
+      id: deferredWakeId,
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_commented",
+      payload: {
+        issueId,
+        interactionId,
+        interactionKind: "request_checkbox_confirmation",
+        interactionStatus: "accepted",
+        mutation: "interaction",
+        checkboxSelection: {
+          prompt: "Choose an option",
+          selectedOptionIds: ["option-a"],
+          selectedOptions: [{ id: "option-a", label: "Option A", description: null }],
+        },
+        _paperclipWakeContext: {
+          issueId,
+          taskId: issueId,
+          interactionId,
+          interactionKind: "request_checkbox_confirmation",
+          interactionStatus: "accepted",
+          checkboxSelection: {
+            prompt: "Choose an option",
+            selectedOptionIds: ["option-a"],
+            selectedOptions: [{ id: "option-a", label: "Option A", description: null }],
+          },
+          wakeReason: "issue_commented",
+          source: "issue.interaction.accept",
+        },
+      },
+      status: "deferred_issue_execution",
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+      idempotencyKey: `interaction:${interactionId}:accepted`,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: ownerRunId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "running",
+      contextSnapshot: {
+        issueId,
+        taskId: issueId,
+        wakeReason: "issue_commented",
+        source: "interaction_response_owner",
+      },
+      createdAt: new Date(resolvedAt.getTime() + 1_000),
+      startedAt: new Date(resolvedAt.getTime() + 1_000),
+      updatedAt: new Date(resolvedAt.getTime() + 1_000),
     });
 
     const heartbeat = heartbeatService(db);
+    const whileOwnerActive = await heartbeat.reconcileStrandedAssignedIssues();
+
+    expect(whileOwnerActive.continuationRequeued).toBe(0);
+    expect(whileOwnerActive.skipped).toBeGreaterThanOrEqual(1);
+    const deferredWhileOwnerActive = await db
+      .select({ status: agentWakeupRequests.status })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, deferredWakeId))
+      .then((rows) => rows[0] ?? null);
+    expect(deferredWhileOwnerActive?.status).toBe("deferred_issue_execution");
+
+    const ownerFinishedAt = new Date();
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "succeeded", finishedAt: ownerFinishedAt, updatedAt: ownerFinishedAt })
+      .where(eq(heartbeatRuns.id, ownerRunId));
+
     const result = await heartbeat.reconcileStrandedAssignedIssues();
 
     expect(result.continuationRequeued).toBe(1);
     expect(result.issueIds).toEqual([issueId]);
+
+    const deferredAfterRecovery = await db
+      .select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, deferredWakeId))
+      .then((rows) => rows[0] ?? null);
+    expect(deferredAfterRecovery?.status).toBe("coalesced");
+    expect(deferredAfterRecovery?.runId).toBeTruthy();
 
     const run = await db
       .select({
@@ -6909,10 +6996,10 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         retryOfRunId: heartbeatRuns.retryOfRunId,
       })
       .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.agentId, agentId))
+      .where(eq(heartbeatRuns.id, deferredAfterRecovery!.runId!))
       .then((rows) => rows[0] ?? null);
     expect(run?.agentId).toBe(agentId);
-    expect(run?.retryOfRunId).toBeNull();
+    expect(run?.retryOfRunId).toBe(ownerRunId);
     expect(run?.contextSnapshot).toMatchObject({
       issueId,
       taskId: issueId,
@@ -6920,10 +7007,15 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       retryReason: "issue_continuation_needed",
       source: "issue.interaction_continuation_recovery",
       interactionId,
-      interactionKind: "request_confirmation",
+      interactionKind: "request_checkbox_confirmation",
       interactionStatus: "accepted",
       interactionContinuationPolicy: "wake_assignee_on_accept",
       interactionResolvedAt: resolvedAt.toISOString(),
+      checkboxSelection: {
+        prompt: "Choose an option",
+        selectedOptionIds: ["option-a"],
+        selectedOptions: [{ id: "option-a", label: "Option A", description: null }],
+      },
     });
   });
 
